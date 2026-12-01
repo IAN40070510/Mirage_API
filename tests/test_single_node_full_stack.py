@@ -8,6 +8,7 @@ import ctypes
 import ctypes.util
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -451,14 +452,111 @@ def _sign_disposable_native_request(
 
 
 def _verify_required_headers_for_all_routes(client: httpx.Client, origin: str) -> None:
-    """核對三平台固定路由缺任一必要 Header 時的 Gateway 原生拒絕。"""
+    """核對三平台固定路由的兩個必要 Header 各自缺少或重複時，Gateway 均拒絕。"""
     for case_id, _, method, path, _, _ in PINNED_HTTP_CASES:
+        request_id = ("x-request-id", uuid4().hex)
+        session = ("x-trusted-session", "disposable")
         for headers, reason in (
-                ({"x-request-id": uuid4().hex}, "gateway_signed_session_required"),
-                ({"x-trusted-session": "disposable"}, "gateway_request_id_required")):
+                ([request_id], "gateway_signed_session_required"),
+                ([session], "gateway_request_id_required"),
+                ([request_id, request_id, session], "gateway_request_id_required"),
+                ([request_id, session, session], "gateway_signed_session_required")):
             response = client.request(method, origin + path, headers=headers)
             assert response.status_code == 403, (case_id, reason, response.status_code)
             assert response.json() == {"detail": reason}, (case_id, reason)
+
+
+def _measure_inventory_reads(origin: str, signer: Ed25519PrivateKey, ca: Path,
+                             admin_dsn: str, request) -> None:
+    """隔離 ARM64 主機量測唯讀 I-04，JUnit 只保留並行度、樣本數與延遲摘要。"""
+    with httpx.Client(verify=ssl.create_default_context(cafile=str(ca)),
+                      timeout=30, trust_env=False) as client, psycopg.connect(
+                          admin_dsn, autocommit=True) as db:
+        def measure_one(_: int) -> tuple[float, float]:
+            """每次使用新 JWS，計算發出請求至收到 Header 與完整 Body 的時間。"""
+            signed = _sign_disposable_native_request(client, origin, signer)
+            start = time.perf_counter()
+            response = client.send(signed, stream=True)
+            try:
+                headers_ms = (time.perf_counter() - start) * 1000
+                response.read()
+                complete_ms = (time.perf_counter() - start) * 1000
+                assert response.status_code == 200, response.status_code
+                assert response.json() == {"sku": "sku-1", "available": 3, "state_version": 4}
+                return headers_ms, complete_ms
+            finally:
+                response.close()
+
+        def percentiles(values: tuple[float, ...]) -> dict[str, float]:
+            """用最近秩定義統計毫秒數，保留樣本數以辨識小樣本尾端限制。"""
+            ordered = sorted(values)
+            return {f"p{p}": round(ordered[math.ceil(len(ordered) * p / 100) - 1], 2)
+                    for p in (50, 95, 99)}
+
+        for concurrency in (1, 4):
+            measure_one(0)
+            baseline = db.execute("SELECT count(*) FROM protected_send_leases").fetchone()[0]
+            start = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                samples = list(pool.map(measure_one, range(24)))
+            elapsed = time.perf_counter() - start
+            headers, complete = zip(*samples)
+            assert db.execute("SELECT count(*) FROM protected_send_leases").fetchone() == (
+                baseline + len(samples),)
+            report = {"clients": concurrency, "samples": len(samples), "http_200": len(samples),
+                      "requests_per_second": round(len(samples) / elapsed, 2),
+                      "headers_ms": percentiles(headers), "complete_ms": percentiles(complete)}
+            request.node.user_properties.append((f"inventory_read_c{concurrency}", json.dumps(report)))
+
+
+def _verify_delivery_recovery(project: str, admin_dsn: str, ca: Path,
+                                      origin: str, signer: Ed25519PrivateKey) -> None:
+    """切斷本次專案的傳輸網路再重啟 Sender，核對故障、重放及新請求的唯一 Lease。"""
+    assert re.fullmatch(r"mirage-sn-full-[0-9a-f]{12}", project)
+    project_filter = "label=com.docker.compose.project=" + project
+    sender = _run([DOCKER, "ps", "--no-trunc", "--quiet", "--filter", project_filter,
+                   "--filter", "label=com.docker.compose.service=sender"]).decode().strip()
+    network = _run([DOCKER, "network", "ls", "--no-trunc", "--quiet", "--filter",
+                    project_filter, "--filter", "label=com.docker.compose.network=delivery"]).decode().strip()
+    assert all(re.fullmatch(r"[0-9a-f]{64}", value) for value in (sender, network))
+
+    with psycopg.connect(admin_dsn, autocommit=True) as db, httpx.Client(
+            verify=ssl.create_default_context(cafile=str(ca)), timeout=30, trust_env=False) as client:
+        def counts() -> tuple[int, int]:
+            """每筆請求完成後，以同一查詢快照讀出 Admission 與實際起送 Lease 總數。"""
+            return db.execute("SELECT (SELECT count(*) FROM response_admissions), "
+                              "(SELECT count(*) FROM protected_send_leases)").fetchone()
+
+        admission, lease = counts()
+        _run([DOCKER, "network", "disconnect", network, sender])
+        try:
+            interrupted = _sign_disposable_native_request(client, origin, signer)
+            denied = client.send(interrupted)
+            assert denied.status_code == 503
+            assert denied.json() == {"detail": "gateway_delivery_unverifiable"}
+            assert counts() == (admission + 1, lease)
+        finally:
+            _run([DOCKER, "network", "connect", "--alias", "sender", network, sender])
+        replay = client.send(interrupted)
+        assert replay.status_code == 503
+        assert counts() == (admission + 1, lease)
+        fresh = _sign_disposable_native_request(client, origin, signer)
+        recovered = client.send(fresh)
+        assert recovered.status_code == 200
+        assert recovered.json() == {"sku": "sku-1", "available": 3, "state_version": 4}
+        assert counts() == (admission + 2, lease + 1)
+
+        _run([DOCKER, "container", "restart", "--time", "10", sender])
+        deadline = time.monotonic() + 45
+        while _run([DOCKER, "inspect", "--format", "{{.State.Health.Status}}", sender]).strip() != b"healthy":
+            assert time.monotonic() < deadline, "isolated Sender did not become healthy"
+            time.sleep(0.5)
+        assert client.send(fresh).status_code == 503
+        assert counts() == (admission + 2, lease + 1)
+        after_restart = client.send(_sign_disposable_native_request(client, origin, signer))
+        assert after_restart.status_code == 200
+        assert after_restart.content == recovered.content
+        assert counts() == (admission + 3, lease + 2)
 
 
 def _verify_client_reset_after_native_status(
@@ -1150,7 +1248,7 @@ serve_fixed_sender_mtls(
     "isolated_medusa_candidate",
 ))
 def test_true_nine_service_compose_sealed_stack_with_physical_scram_and_tls(
-        tmp_path, sender_mode: str):
+        tmp_path, sender_mode: str, request):
     """各以拋棄式九容器驗證正式 Sender 封閉，及測試專用 Receipt 起送候選。"""
     if (os.environ.get("MIRAGE_SINGLE_NODE_FULL_STACK_ISOLATED") != "true"
             or os.environ.get("MIRAGE_SINGLE_NODE_DISPOSABLE_COMPOSE_PROJECT") != "true"
@@ -1359,6 +1457,10 @@ def test_true_nine_service_compose_sealed_stack_with_physical_scram_and_tls(
             assert conn.execute(
                 "SELECT count(*) FROM protected_world_rejection_sources"
             ).fetchone() == (0 if sender_mode == "sealed" else 3,)
+        if sender_mode == "isolated_receipt_candidate":
+            _verify_delivery_recovery(project, admin_dsn, ca, origin, signer)
+            if os.environ.get("MIRAGE_SINGLE_NODE_MEASURE_READS") == "true":
+                _measure_inventory_reads(origin, signer, ca, admin_dsn, request)
     finally:
         try:
             if created:

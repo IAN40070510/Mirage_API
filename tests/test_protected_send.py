@@ -932,6 +932,43 @@ def test_irreversible_snapshot_purge_fence_denies_new_send_without_rewriting_gra
             )
 
 
+@pytest.mark.parametrize("same_operation", [True, False])
+def test_concurrent_gc_rechecks_committed_fence_identity(isolated_test_dsn, same_operation):
+    """讓第一筆 GC 延後提交，確認等待中的同操作可對帳、不同操作維持拒絕。"""
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+
+    admission, _, _, _ = _authorized_pin(isolated_test_dsn)
+    operation = uuid4()
+    app = "purge_race_" + uuid4().hex
+    purger = PostgresProtectedSnapshotPurger(
+        make_conninfo(isolated_test_dsn, application_name=app), expected_login=_login(isolated_test_dsn))
+    with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(isolated_test_dsn) as first:
+        first.execute(
+            "INSERT INTO protected_authorized_snapshot_purge_fences "
+            "(admission_id,gc_operation_id,purge_reason) VALUES (%s,%s,'retention_expired')",
+            (admission.admission_id, operation),
+        )
+        waiter = pool.submit(purger.fence_snapshot, admission_id=admission.admission_id,
+                             gc_operation_id=operation if same_operation else uuid4(),
+                             purge_reason="retention_expired")
+        with psycopg.connect(isolated_test_dsn, autocommit=True) as monitor:
+            deadline = time.monotonic() + 2
+            while not monitor.execute(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name=%s "
+                    "AND %s=ANY(pg_blocking_pids(pid)))", (app, first.info.backend_pid)).fetchone()[0]:
+                assert time.monotonic() < deadline, "second GC did not reach the protected row"
+                time.sleep(0.01)
+        first.commit()
+        if same_operation:
+            assert waiter.result(timeout=3) is True
+        else:
+            with pytest.raises(ProtectedGrantError, match="purge_rebound"):
+                waiter.result(timeout=3)
+        assert first.execute("SELECT gc_operation_id FROM protected_authorized_snapshot_purge_fences "
+                             "WHERE admission_id=%s", (admission.admission_id,)).fetchall() == [(operation,)]
+
+
 def test_active_send_lease_prevents_snapshot_purge_fence(isolated_test_dsn):
     """Sender 已開始或 ACK 未知時 GC 不能在其 Pin 之下刪除執行資格。"""
     import psycopg

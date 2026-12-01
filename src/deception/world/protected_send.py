@@ -510,22 +510,26 @@ class PostgresProtectedSnapshotPurger(_ProtectedConnection):
                 cursor.execute("SELECT current_setting('transaction_isolation')")
                 if cursor.fetchone()[0] != "read committed":
                     raise ProtectedGrantError("protected_snapshot_purge_requires_read_committed")
-                cursor.execute(
+                identity_sql = (
                     "SELECT gc_operation_id,purge_reason "
-                    "FROM protected_authorized_snapshot_purge_fences "
-                    "WHERE admission_id=%s", (admission_id,),
+                    "FROM protected_authorized_snapshot_purge_fences WHERE admission_id=%s"
                 )
+                cursor.execute(identity_sql, (admission_id,))
                 existing = cursor.fetchone()
-                if existing is not None:
-                    if existing != (gc_operation_id, purge_reason):
-                        raise ProtectedGrantError("protected_snapshot_purge_rebound")
-                    return True
-                cursor.execute(
-                    """INSERT INTO protected_authorized_snapshot_purge_fences (
-                           admission_id,gc_operation_id,purge_reason)
-                       VALUES (%s,%s,%s)""",
-                    (admission_id, gc_operation_id, purge_reason),
-                )
+                if existing is None:
+                    cursor.execute(
+                        """INSERT INTO protected_authorized_snapshot_purge_fences (
+                               admission_id,gc_operation_id,purge_reason)
+                           VALUES (%s,%s,%s) ON CONFLICT (admission_id) DO NOTHING""",
+                        (admission_id, gc_operation_id, purge_reason),
+                    )
+                    if cursor.rowcount == 1:
+                        return True
+                    # 並行寫入可能在首次 SELECT 後才提交，必須以新快照核對勝者身分。
+                    cursor.execute(identity_sql, (admission_id,))
+                    existing = cursor.fetchone()
+                if existing != (gc_operation_id, purge_reason):
+                    raise ProtectedGrantError("protected_snapshot_purge_rebound")
         return True
 
 

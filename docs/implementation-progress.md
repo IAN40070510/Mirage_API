@@ -1,5 +1,13 @@
 # Mirage_API 實作與驗收狀態
 
+## 2026-12-01 單機驗收
+
+- `d53ec4bd7efb43d3e168b000caf29a5d2157c1f6` 已提交六個先前暫存檔案。由此提交建置 ARM64 映像後，四模式九容器、部署與還原控制 56 項通過（`job_01M8R50K2A00VCDA3KC35Z6Y87`）；另批實體 PostgreSQL、還原及整鏈 59 項通過（`job_01M8R57HG900F26YTJRMSBJXDG`），四個 GitHub Actions 工作流程均成功。
+- G3b：封閉 Gateway 對 20 條路由逐一驗證 Request ID 與簽章 Header 各自缺少或重複，共 80 個精確的 403 與拒絕原因。檢查後資料庫 Receipt 與 Send Lease 皆零。ARM64 `job_01M8R58CS5000XW9BDSGBZTPD9`。
+- G5：同 Admission 的兩個 GC 操作爭用時，後提交者以新的 PostgreSQL 快照核對勝者的操作 ID 及原因。相同身分取得原有 Fence，不同身分收到拒絕，只有一列落盤。含 GC 與 Sender 互斥的 PG17 測試共 5 項通過（`job_01M8R5E2TY002JR0K152BX542B`）。此驗收涵蓋 Fence，資料保留期與內容實刪另行驗收。
+- G6：切離本次 Compose 的 Sender 傳輸網路，Client 收到固定 503，Admission 增一、Lease 不變。接回後，相同 JWS 重送被拒，新請求原生 200。真實 Sender 容器重啟後再驗證舊 JWS 被拒、新請求取得相同 Body 與唯一 Lease（`job_01M8R54P2300GKMZ192XGS4VBZ`）。[隔離庫存讀取效能](security/world-db/http-latency-baseline.md)另列單機量測。
+- 正式 Profile、正式 Sender、G5 部署／實刪、G6 剩餘故障與版本回退仍開放。Trusted Send 維持關閉。
+
 ## 2026-11-27 單機隔離驗收
 
 - 基線 `170db408c3c0da8a67429bef8b72ca79c998260e`：實體九容器、Compose 與還原控制 55 項通過；另批 PostgreSQL／G5 還原與 G6 整鏈 59 項通過。兩批均無跳過，四個 GitHub Actions 工作流程成功。
