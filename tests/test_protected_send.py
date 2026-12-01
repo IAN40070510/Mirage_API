@@ -20,6 +20,7 @@ from deception.world import (
     ProtectedGrantError, ProtectedLeaseTransmission, ProtectedPinnedASGIResponse,
     ProtectedSendLease,
     ProtectedSendReconciliation,
+    ProtectedRestoreQuarantineSummary,
 )
 from deception.world.transmission import TransmissionError, response_envelope, response_hashes
 from test_protected_grant import _grant, _login, _promote, _seed
@@ -417,6 +418,34 @@ def test_known_local_restore_blocks_future_send_lease_persistently(isolated_test
         assert connection.execute("SELECT state FROM response_admissions WHERE admission_id=%s",
                                   (admission.admission_id,)).fetchone() == ("SEND_AUTHORIZED",)
         assert connection.execute("SELECT count(*) FROM protected_send_leases").fetchone() == (0,)
+
+
+def test_known_restore_summary_requires_marker_and_never_rearms_unknown_send(isolated_test_dsn):
+    """Restore 對帳須先有真 Marker；既有已起送 Lease 即使 ACK 未知也不得再發。"""
+    admission, owner, envelope, seeded = _authorized_pin(isolated_test_dsn)
+    login = _login(isolated_test_dsn)
+    sender = PostgresProtectedSender(isolated_test_dsn, expected_login=login)
+    with pytest.raises(ProtectedGrantError, match="summary_requires_quarantine"):
+        sender.summarize_known_restore_quarantine()
+    lease = sender.start_send(
+        admission_id=admission.admission_id, receipt_id=seeded[3], owner=owner,
+        request_fingerprint=admission.request_binding_digest, expected_envelope=envelope,
+    )
+    assert lease is not None
+    assert PostgresKnownRestoreRecorder(
+        isolated_test_dsn, expected_login=login,
+    ).mark_known_restore(uuid4())
+    summary = sender.summarize_known_restore_quarantine()
+    assert summary == ProtectedRestoreQuarantineSummary(
+        known_restore_events=1, protected_snapshots=1,
+        authorized_without_lease=0, started_or_unknown=1, terminal=0,
+        purge_fenced=0, send_leases=1, other_states=0,
+    )
+    assert summary.retry_permitted is False
+    assert sender.start_send(
+        admission_id=admission.admission_id, receipt_id=seeded[3], owner=owner,
+        request_fingerprint=admission.request_binding_digest, expected_envelope=envelope,
+    ) is None
 
 
 def test_known_restore_commit_ack_lost_remains_quarantined_and_idempotent(isolated_test_dsn,
@@ -901,6 +930,43 @@ def test_irreversible_snapshot_purge_fence_denies_new_send_without_rewriting_gra
                 "DELETE FROM protected_authorized_snapshot_purge_fences WHERE admission_id=%s",
                 (admission.admission_id,),
             )
+
+
+@pytest.mark.parametrize("same_operation", [True, False])
+def test_concurrent_gc_rechecks_committed_fence_identity(isolated_test_dsn, same_operation):
+    """讓第一筆 GC 延後提交，確認等待中的同操作可對帳、不同操作維持拒絕。"""
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+
+    admission, _, _, _ = _authorized_pin(isolated_test_dsn)
+    operation = uuid4()
+    app = "purge_race_" + uuid4().hex
+    purger = PostgresProtectedSnapshotPurger(
+        make_conninfo(isolated_test_dsn, application_name=app), expected_login=_login(isolated_test_dsn))
+    with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(isolated_test_dsn) as first:
+        first.execute(
+            "INSERT INTO protected_authorized_snapshot_purge_fences "
+            "(admission_id,gc_operation_id,purge_reason) VALUES (%s,%s,'retention_expired')",
+            (admission.admission_id, operation),
+        )
+        waiter = pool.submit(purger.fence_snapshot, admission_id=admission.admission_id,
+                             gc_operation_id=operation if same_operation else uuid4(),
+                             purge_reason="retention_expired")
+        with psycopg.connect(isolated_test_dsn, autocommit=True) as monitor:
+            deadline = time.monotonic() + 2
+            while not monitor.execute(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name=%s "
+                    "AND %s=ANY(pg_blocking_pids(pid)))", (app, first.info.backend_pid)).fetchone()[0]:
+                assert time.monotonic() < deadline, "second GC did not reach the protected row"
+                time.sleep(0.01)
+        first.commit()
+        if same_operation:
+            assert waiter.result(timeout=3) is True
+        else:
+            with pytest.raises(ProtectedGrantError, match="purge_rebound"):
+                waiter.result(timeout=3)
+        assert first.execute("SELECT gc_operation_id FROM protected_authorized_snapshot_purge_fences "
+                             "WHERE admission_id=%s", (admission.admission_id,)).fetchall() == [(operation,)]
 
 
 def test_active_send_lease_prevents_snapshot_purge_fence(isolated_test_dsn):

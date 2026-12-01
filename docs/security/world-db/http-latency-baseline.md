@@ -1,6 +1,6 @@
 # Mirage Trusted HTTP 延遲初步診斷（隔離環境）
 
-> 狀態：**PRELIMINARY / END-TO-END NOT_RUN**；`MIR-SEC-WORLD-001` **OPEN**。
+> 狀態：**隔離 I-04 已量測；正式傳輸與完整分段待驗**；`MIR-SEC-WORLD-001` **OPEN**。
 > 此文件只記錄效能證據與後續量測條件；**不**是安全驗收或正式發送核准。
 > Production trusted send / DECEIVE：**OFF**；未修改現有 staging。
 
@@ -10,6 +10,22 @@
 目前正式 Trusted HTTP 入口仍有硬性 Release Fuse，故**沒有**可信的真實完整請求 P50／P95／P99、TTFB 或並行吞吐量數據。
 
 本輪唯讀原始碼檢查及 PostgreSQL 隔離微基準可建立兩個候選熱點，但尚無法斷言何者主導真實延遲。
+
+### 2026-12-01 隔離九容器 I-04 暖機後量測
+
+ARM64 單機 4 核，Client 經真 TLS、PG17、獨立 Verifier 與候選 Sender 讀取庫存。每組先暖機一次；
+每筆重新簽發 JWS，使用持續開啟的 HTTPX Client。延遲從 Client 發出請求算起，包含等待 Header 和讀完 Body；
+吞吐量含簽章及工作排程。每組 24 筆皆回 200，精確增加 24 筆 Lease。
+
+| 並行數 | 每秒請求 | 收齊 Header P50 / P95 / P99（ms） | 完整 Body P50 / P95 / P99（ms） |
+| ---: | ---: | --- | --- |
+| 1 | 2.41 | 413.76 / 426.87 / 457.98 | 414.00 / 427.27 / 459.15 |
+| 4 | 5.71 | 651.20 / 891.15 / 978.60 | 651.71 / 894.23 / 980.17 |
+
+ARM64 工作 `job_01M8R5ABCZ00W5P5Q6GAESVRT1`。在既有九容器 opt-in 條件下增加
+`MIRAGE_SINGLE_NODE_MEASURE_READS=true`，執行 `isolated_receipt_candidate` 參數案例即可重測；
+JUnit testcase properties 保存兩組摘要。每組只有 24 筆，最近秩 P99 等於最大觀測值。
+此批僅代表暖機後、同機 I-04 的成功回應，完整階段拆分、冷啟動與其他路徑仍待測。
 
 ## 2. 已量測：資料庫重建連線的固定成本
 
