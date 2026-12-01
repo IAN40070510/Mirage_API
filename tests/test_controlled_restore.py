@@ -311,3 +311,48 @@ def test_real_compose_restore_requires_stopped_replica_in_manifest():
     finally:
         for spec in created:
             subprocess.run([*docker, "rm", "-v", spec.container_id], check=True, timeout=30)
+
+
+def test_real_daemon_restore_controllers_cannot_overlap():
+    """兩個控制器爭用同一實體 daemon；只有持鎖者能完成，釋放後可再次取得。"""
+    if os.environ.get("MIRAGE_G5_REAL_DOCKER_QUIESCE_ISOLATED") != "true":
+        pytest.skip("requires explicitly isolated disposable Docker daemon")
+    docker = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", "container"]
+    created = []
+    try:
+        for role in ("sender", "ingress"):
+            name = "mirage-g5-controller-" + uuid4().hex
+            cid = subprocess.check_output([
+                *docker, "create", "--name", name, "--pull", "never", "--network", "none",
+                "--label", "mirage.restore.stop_eligible=true",
+                "--label", "mirage.restore.role=" + role, "postgres:17.6-alpine", "true",
+            ], text=True, timeout=30).strip()
+            created.append(RestoreContainer(cid, "/" + name, role))
+        first = DockerRestoreIsolation(created)
+        second = DockerRestoreIsolation(created)
+        with first.exclusive_restore(uuid4()):
+            with pytest.raises(ControlledRestoreError):
+                with second.exclusive_restore(uuid4()):
+                    pytest.fail("concurrent controller obtained daemon lock")
+        event = uuid4()
+        lock_id = None
+        try:
+            with pytest.raises(RuntimeError, match="interrupted"):
+                with second.exclusive_restore(event):
+                    lock_id = subprocess.check_output([
+                        *docker, "ls", "--all", "--no-trunc", "--quiet",
+                        "--filter", "label=mirage.restore.controller_event=" + str(event),
+                    ], text=True, timeout=30).strip()
+                    assert len(lock_id) == 64
+                    raise RuntimeError("interrupted")
+            with pytest.raises(ControlledRestoreError, match="g5_restore_lock_unavailable"):
+                with first.exclusive_restore(uuid4()):
+                    pytest.fail("controller acquired interrupted restore lock")
+        finally:
+            if lock_id and len(lock_id) == 64:
+                subprocess.run([*docker, "rm", "-v", lock_id], check=True, timeout=30)
+        with second.exclusive_restore(uuid4()):
+            second.require_quiescent()
+    finally:
+        for spec in created:
+            subprocess.run([*docker, "rm", "-v", spec.container_id], check=True, timeout=30)

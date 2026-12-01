@@ -555,6 +555,16 @@ Inventory 真實已提交版本 3，讓兩張有效而不同的 JWS 同時預留
 一次，兩張舊 JWS 都不可重放；與 C-03 一同收集併發子項證據，
 不得外推成完整跨節點／斷線／DB 恢復測試。
 
+### 單機原生拒絕與 URL 補驗（2026-11-27）
+
+| 路由 | 已驗條件 | 實際結果 |
+| --- | --- | --- |
+| I-01、C-03、C-04 | 預留、新增品項或更新數量超過庫存 | 原生 409 `insufficient_synthetic_inventory`，之後同版合法操作成功 |
+| C-06 | 已完成的 Cart 再次完成 | 原生 409 `cart_not_active`，沒有第二筆 Order Commit |
+| I-04 | SKU 含空白、中文及標點、四位元組 UTF-8 | 真 Gateway 收到固定編碼路徑，送回正確 SKU、數量、版本及原生 200 |
+
+三平台的其餘路由與故障變體仍按下表門檻驗收。此批使用隔離 Publisher Profile。
+
 ## 安全簽收門檻
 
 1. **入口拓樸**：Gateway 以獨立 CA／Client Certificate 直連 Verifier，

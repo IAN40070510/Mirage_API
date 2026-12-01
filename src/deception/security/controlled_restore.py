@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import json
 import re
 import subprocess
-from typing import Callable, Protocol, Sequence
+from typing import Callable, Iterator, Protocol, Sequence
 from uuid import UUID
 
 from deception.security.restore_bootstrap import (
@@ -137,6 +138,31 @@ class DockerRestoreIsolation:
         if discovered != set(inspected):
             raise ControlledRestoreError("g5_restore_compose_manifest_incomplete")
 
+    @contextmanager
+    def exclusive_restore(self, event: UUID) -> Iterator[None]:
+        """以同一 Docker daemon 的唯一容器名稱序列化停流、Restore 和 Marker 讀回。"""
+        if not isinstance(event, UUID) or event.version != 4:
+            raise ControlledRestoreError("g5_restore_uuid4_required")
+        inspected = self._inspect()
+        image = next(iter(inspected.values())).get("Image")
+        if not isinstance(image, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
+            raise ControlledRestoreError("g5_restore_lock_image_unverified")
+        # Docker 原子保留容器名稱。鎖容器永不啟動，不從 Registry 下載映像。
+        try:
+            lock_id = self._docker(
+                "container", "create", "--name", "mirage-g5-controlled-restore-lock",
+                "--pull", "never", "--network", "none", "--restart", "no",
+                "--label", "mirage.restore.controller_event=" + str(event),
+                "--entrypoint", "/bin/true", image,
+            ).decode("ascii").strip()
+        except (ControlledRestoreError, UnicodeError):
+            raise ControlledRestoreError("g5_restore_lock_unavailable") from None
+        if not re.fullmatch(r"[a-f0-9]{64}", lock_id):
+            raise ControlledRestoreError("g5_restore_lock_identity_unverified")
+        # 鎖取得後若程序崩潰或還原失敗，保留鎖供人工對帳，不可接手或自動重試。
+        yield
+        self._docker("container", "rm", "--volumes", lock_id)
+
     def stop_and_verify(self) -> None:
         """先驗證全部 opt-in 身分再依精確 ID 停機，之後確認無活躍 PID。"""
         inspected = self._inspect()
@@ -176,18 +202,21 @@ def run_controlled_known_restore(*, isolation: RestoreIsolation,
     if not callable(restore_world):
         raise ControlledRestoreError("g5_restore_action_required")
     try:
-        isolation.stop_and_verify()
-        isolation.require_quiescent()
-        restore_world()
-        isolation.require_quiescent()
-        inserted = quarantine_restored_world(
-            restore_event_id=restore_event_id, recorder_dsn=recorder_dsn,
-            recorder_login=recorder_login, sender_dsn=sender_dsn,
-            sender_login=sender_login, schema=schema,
-            ingress_stopped=True, restore_complete=True,
-        )
-        isolation.require_quiescent()
-        return inserted
+        guard = (isolation.exclusive_restore(restore_event_id)
+                 if isinstance(isolation, DockerRestoreIsolation) else nullcontext())
+        with guard:
+            isolation.stop_and_verify()
+            isolation.require_quiescent()
+            restore_world()
+            isolation.require_quiescent()
+            inserted = quarantine_restored_world(
+                restore_event_id=restore_event_id, recorder_dsn=recorder_dsn,
+                recorder_login=recorder_login, sender_dsn=sender_dsn,
+                sender_login=sender_login, schema=schema,
+                ingress_stopped=True, restore_complete=True,
+            )
+            isolation.require_quiescent()
+            return inserted
     except (ControlledRestoreError, RestoreBootstrapError):
         raise
     except Exception:

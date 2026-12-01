@@ -216,8 +216,14 @@ M-01～M-07 成功初測 `job_01M8BHBTS700RHXYNDP8VT9MWF`
 停止並機器核對所有入口與 Sender 後才執行 World 還原、寫入 Known Restore
 Marker 並由獨立 Sender 帳號讀回。每次檢查 Compose 容器時，控制器枚舉同專案所有容器（含停止的副本），
 將 Gateway、Verifier、Sender 及具有停流標籤的容器 ID 與 Manifest 比對。
-缺少服務、混用專案或漏列副本會中止還原。目前仍缺少部署變動的序列鎖、
-外部連線 Drain、GC 真刪除與正式放行流程。
+缺少服務、混用專案或漏列副本會中止還原。受控還原以同一 Docker daemon 上固定名稱
+`mirage-g5-controlled-restore-lock` 的已建立容器取得互斥權。鎖容器使用本機既有映像，
+不啟動。第二個控制器無法取得名稱時會在停機前退出。只有最後一次停流核對成功後才以
+完整容器 ID 回收鎖。中斷或結果不明時保留鎖：維持停流，查核鎖的
+`mirage.restore.controller_event`、資料庫還原狀態及雙帳號 Marker 紀錄，完成對帳後
+由操作人員依已核對的完整容器 ID 回收。禁止依名稱盲刪鎖或直接恢復 Sender。
+此互斥只涵蓋經控制器發起的還原；部署工具與原始 Docker 指令的並行變更、
+外部連線排空、GC 實刪及放行流程仍需各自驗收。
 
 - 容器、DB、TLS 或 ACL 錯誤：禁止回退 Demo／Runtime 明文路徑；必須停留在
   `NO-GO`，保留診斷碼與不含 Secret 的證據。

@@ -1,5 +1,12 @@
 # Mirage_API 實作與驗收狀態
 
+## 2026-11-27 單機隔離驗收
+
+- 基線 `170db408c3c0da8a67429bef8b72ca79c998260e`：實體九容器、Compose 與還原控制 55 項通過；另批 PostgreSQL／G5 還原與 G6 整鏈 59 項通過。兩批均無跳過，四個 GitHub Actions 工作流程成功。
+- G3b：I-01、C-03、C-04 庫存不足與 C-06 重複完成均傳回具受保護來源的原生 409。測試核對回應、重放、世界版本、Commit 和拒絕來源筆數。I-04 新增空白、帶標點中文及 emoji 三個 SKU，真 Client 以固定 percent-encoded 位元組收到正確數量與版本；ARM64 工作 `job_01M8CX2E9600A8NQJA60ZMCNC2`。
+- G5：經同一 Docker daemon 的控制器以固定容器名稱互斥；完整還原與 Marker 讀回成功才釋放。真 daemon 驗證競爭者遭拒、異常時鎖保留及人工對帳後可重新取得，`job_01M8CX7ZEJ00P43AWKZHRVWXCX` 共 22 項通過。操作與復原邊界見[單機 Compose](single-node-compose.md)。
+- 發布維持 NO-GO。正式 Publisher Profile、G4 發送放行、G5 部署與清理及 G6 故障與效能矩陣仍依各自驗收表進行。
+
 ## 2026-11-25 G3b～G6 安全 Gate 增量（未正式結案）
 
 **2026-11-26 D-74 正式架構選擇：單機 Docker Compose。**

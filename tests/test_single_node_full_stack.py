@@ -376,7 +376,8 @@ def _seed_disposable_native_inventory(admin_dsn: str,
         session_id="session", session_epoch=1, access_mode="inventory",
     )
     SyntheticInventory(admin_dsn).resolve(
-        binding, {"inventory": {"sku-1": 4}, "reservations": {}},
+        binding, {"inventory": {"sku-1": 4, "sku with space": 2, "品項+特別:版": 3, "📦": 7},
+                  "reservations": {}},
         now=int(time.time()), ttl=600,
     )
 
@@ -484,6 +485,19 @@ def _exercise_disposable_inventory_native_matrix(
     """在真九容器驗證 I-01～I-04 的原生 200／409、World Commit 與重放拒絕。"""
     signed = []
 
+    for encoded, sku, available in (
+            ("sku%20with%20space", "sku with space", 2),
+            ("%E5%93%81%E9%A0%85+%E7%89%B9%E5%88%A5:%E7%89%88", "品項+特別:版", 3),
+            ("%F0%9F%93%A6", "📦", 7)):
+        path = "/synthetic/inventory/" + encoded
+        request = _sign_disposable_native_request(client, origin, signer, path=path)
+        assert request.url.raw_path == path.encode("ascii")
+        response = client.send(request)
+        assert response.status_code == 200, (encoded, response.status_code)
+        assert response.headers["content-type"] == "application/json"
+        assert response.json() == {"sku": sku, "available": available, "state_version": 1}
+        signed.append(request)
+
     missing_sku = _sign_disposable_native_request(
         client, origin, signer, path="/synthetic/inventory/not-in-world",
     )
@@ -551,17 +565,20 @@ def _exercise_disposable_inventory_native_matrix(
     assert cancelled_twice.content == b'{"code":"reservation_not_active"}'
     signed.append(cancel_again)
 
-    unknown_reserve = _sign_disposable_native_request(
-        client, origin, signer, method="POST",
-        path="/synthetic/inventory/reservations",
-        body={"sku": "not-in-world", "quantity": 1, "expected_version": 3,
-              "idempotency_key": "single-node-unknown-" + uuid4().hex,
-              "commit_attempt_id": str(uuid4())},
-    )
-    rejected = client.send(unknown_reserve)
-    assert rejected.status_code == 409, rejected.text
-    assert rejected.content == b'{"code":"unknown_synthetic_sku"}'
-    signed.append(unknown_reserve)
+    for sku, quantity, code in (
+            ("not-in-world", 1, "unknown_synthetic_sku"),
+            ("sku-1", 5, "insufficient_synthetic_inventory")):
+        reserve_denied = _sign_disposable_native_request(
+            client, origin, signer, method="POST", path="/synthetic/inventory/reservations",
+            body={"sku": sku, "quantity": quantity, "expected_version": 3,
+                  "idempotency_key": "single-node-reserve-" + uuid4().hex,
+                  "commit_attempt_id": str(uuid4())},
+        )
+        rejected = client.send(reserve_denied)
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.headers["content-type"] == "application/json"
+        assert rejected.content == json.dumps({"code": code}, separators=(",", ":")).encode()
+        signed.append(reserve_denied)
 
     # G6：兩份不同 JWS 都已驗證，但同一 World Version 只可提交一次。
     concurrent = [
@@ -684,6 +701,9 @@ def _exercise_disposable_cart_native_matrix(
         code="unknown_synthetic_variant",
         body=mutation(1, "unknown", variant_id="absent", quantity=1),
     ) == {"code": "unknown_synthetic_variant"}
+    native("POST", cart_path + "/line-items", binding=cart, expected=409,
+           code="insufficient_synthetic_inventory",
+           body=mutation(1, "excess-add", variant_id="v1", quantity=99))
     add_attempt = str(uuid4())
     added = native(
         "POST", cart_path + "/line-items", binding=cart,
@@ -706,6 +726,8 @@ def _exercise_disposable_cart_native_matrix(
     ) == {"code": "operation_not_found"}
 
     item_path = cart_path + "/line-items/" + item["id"]
+    native("POST", item_path, binding=cart, expected=409,
+           code="insufficient_synthetic_inventory", body=mutation(2, "excess-update", quantity=99))
     updated = native(
         "POST", item_path, binding=cart,
         body=mutation(2, "update", quantity=3),
@@ -739,6 +761,8 @@ def _exercise_disposable_cart_native_matrix(
         body=mutation(5, "complete"),
     )
     assert completed["state_version"] == 6
+    native("POST", cart_path + "/complete", binding=cart, expected=409,
+           code="cart_not_active", body=mutation(6, "already-completed"))
     order_id = completed["order"]["id"]
     assert completed["order"]["cart_id"] == cart_id
     order = world.resource_binding(
@@ -799,7 +823,7 @@ def _exercise_disposable_cart_native_matrix(
     after_race = native("GET", race_path, binding=race_cart)
     assert after_race["state_version"] == 2
     assert after_race["cart"]["items"] == winner.json()["cart"]["items"]
-    assert native_count == 18
+    assert native_count == 21
     return native_count + 1
 
 
@@ -1312,7 +1336,7 @@ def test_true_nine_service_compose_sealed_stack_with_physical_scram_and_tls(
                 ).fetchone() == (7,)
                 assert conn.execute(
                     "SELECT count(*) FROM protected_world_rejection_sources"
-                ).fetchone() == (5,)
+                ).fetchone() == (8,)
                 return
             for table in ("replay_entries", "ingress_receipts", "read_admissions",
                           "protected_world_read_sources", "candidate_records",
@@ -1334,7 +1358,7 @@ def test_true_nine_service_compose_sealed_stack_with_physical_scram_and_tls(
             ).fetchone() == (0 if sender_mode == "sealed" else 3,)
             assert conn.execute(
                 "SELECT count(*) FROM protected_world_rejection_sources"
-            ).fetchone() == (0 if sender_mode == "sealed" else 2,)
+            ).fetchone() == (0 if sender_mode == "sealed" else 3,)
     finally:
         try:
             if created:
