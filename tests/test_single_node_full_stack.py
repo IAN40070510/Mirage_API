@@ -559,6 +559,52 @@ def _verify_delivery_recovery(project: str, admin_dsn: str, ca: Path,
         assert counts() == (admission + 3, lease + 2)
 
 
+def _verify_sealed_sender_rollback(project: str, base: list[str], env: dict[str, str],
+                                   origin: str, ca: Path, signer: Ed25519PrivateKey,
+                                   admin_dsn: str, previous_image: str) -> None:
+    """在同一測試資料庫降版為封閉 Sender 再復原，比對原始映像與逐次起送筆數。"""
+    assert re.fullmatch(r"mirage-sn-full-[0-9a-f]{12}", project)
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", previous_image)
+    formal = [COMPOSE_BIN, "-p", project, "-f", str(COMPOSE)]
+    assert base[:len(formal)] == formal
+
+    def replace(compose: list[str], image: str) -> str:
+        """只重新建立拋棄式專案的 Sender，等待健康後讀回容器實際映像 ID。"""
+        settings = {**env, "MIRAGE_SINGLE_NODE_IMAGE": image}
+        _run([*compose, "up", "-d", "--wait", "--wait-timeout", "60", "--pull", "never",
+              "--no-deps", "--force-recreate", "sender"], env=settings, timeout=90)
+        sender_id = _run([*compose, "ps", "-q", "sender"], env=settings).decode().strip()
+        assert re.fullmatch(r"[0-9a-f]{12,64}", sender_id)
+        return _run([DOCKER, "inspect", "--format", "{{.Image}}", sender_id]).decode().strip()
+
+    current_image = _run([DOCKER, "image", "inspect", "--format", "{{.Id}}",
+                          env["MIRAGE_SINGLE_NODE_IMAGE"]]).decode().strip()
+    assert previous_image != current_image
+    with psycopg.connect(admin_dsn, autocommit=True) as db, httpx.Client(
+            verify=ssl.create_default_context(cafile=str(ca)), timeout=30, trust_env=False) as client:
+        def counts() -> tuple[int, int]:
+            """降版前後讀回同一資料庫的 Admission 和不可逆 Lease 數量。"""
+            return db.execute("SELECT (SELECT count(*) FROM response_admissions), "
+                              "(SELECT count(*) FROM protected_send_leases)").fetchone()
+
+        admission, lease = counts()
+        try:
+            assert replace(formal, previous_image) == previous_image
+            denied_request = _sign_disposable_native_request(client, origin, signer)
+            denied = client.send(denied_request)
+            assert denied.status_code == 503
+            assert denied.json() == {"detail": "gateway_delivery_unverifiable"}
+            assert counts() == (admission + 1, lease)
+        finally:
+            assert replace(base, env["MIRAGE_SINGLE_NODE_IMAGE"]) == current_image
+        assert client.send(denied_request).status_code == 503
+        assert counts() == (admission + 1, lease)
+        fresh = client.send(_sign_disposable_native_request(client, origin, signer))
+        assert fresh.status_code == 200
+        assert fresh.json() == {"sku": "sku-1", "available": 3, "state_version": 4}
+        assert counts() == (admission + 2, lease + 1)
+
+
 def _verify_client_reset_after_native_status(
         client: httpx.Client, origin: str, signer: Ed25519PrivateKey, ca: Path) -> None:
     """真 Client 讀到原生 200 後以 TCP RST 關閉，重送相同 JWS 必須遭拒。"""
@@ -1459,6 +1505,10 @@ def test_true_nine_service_compose_sealed_stack_with_physical_scram_and_tls(
             ).fetchone() == (0 if sender_mode == "sealed" else 3,)
         if sender_mode == "isolated_receipt_candidate":
             _verify_delivery_recovery(project, admin_dsn, ca, origin, signer)
+            previous_image = os.environ.get("MIRAGE_SINGLE_NODE_PREVIOUS_SENDER_IMAGE_ID")
+            if previous_image:
+                _verify_sealed_sender_rollback(project, base, env, origin, ca, signer,
+                                               admin_dsn, previous_image)
             if os.environ.get("MIRAGE_SINGLE_NODE_MEASURE_READS") == "true":
                 _measure_inventory_reads(origin, signer, ca, admin_dsn, request)
     finally:

@@ -8,6 +8,27 @@
 - G6：切離本次 Compose 的 Sender 傳輸網路，Client 收到固定 503，Admission 增一、Lease 不變。接回後，相同 JWS 重送被拒，新請求原生 200。真實 Sender 容器重啟後再驗證舊 JWS 被拒、新請求取得相同 Body 與唯一 Lease（`job_01M8R54P2300GKMZ192XGS4VBZ`）。[隔離庫存讀取效能](security/world-db/http-latency-baseline.md)另列單機量測。
 - 正式 Profile、正式 Sender、G5 部署／實刪、G6 剩餘故障與版本回退仍開放。Trusted Send 維持關閉。
 
+### G6 單一 Sender 混合版本回退實測
+
+在 `3b05cf42129ede11bd3f73c5c6ae86b25364c58d` 的單機 Compose 中，保留 Gateway、資料庫與其餘服務，
+將 Sender 替換為既有 `sn-4305d4c` 映像的正式封閉入口。容器健康後核對實際 image ID，
+新簽請求回 503，Admission 新增一筆，Lease 無增加。還原候選 Sender 後，
+重送原請求被拒，另一份有效請求回 200 且只新增一筆 Lease。試跑
+`job_01M8R5P7DC00K3QCNY4X539RP9` 通過。這筆證據只涵蓋單一 Sender 的應用版本切換。
+
+重跑方式：執行既有九容器 `isolated_receipt_candidate` 案例，設定
+`MIRAGE_SINGLE_NODE_PREVIOUS_SENDER_IMAGE_ID` 為本機舊 Sender 的完整 `sha256:` image ID。
+本輪使用 `sha256:3d94e26e672c4c7c0786ec4813d15d0d4422a2118dde65e3810ddfb62c1153c2`。
+測試用隨機 Compose Project，只重建 Sender，禁止拉取其他映像。
+
+### G3b 正式 Publisher Profile 尚待裁決
+
+`medusa_cart_projection.load_contract` 分別提供官方規格與允許匿名訂單
+`customer_id=null` 的有效規格。Protected Projector 使用後者，
+Publisher 卻要求證據帶有 `official_schema_valid=true`。因此 M-06 完成訂單及
+M-07 查訂單的隔離 200 不能簽成官方 schema 相容。正式放行需要
+逐操作比對實際核准證據，明確裁決訪客例外範圍；單一平台的測試旗標不足以放行。
+
 ## 2026-11-27 單機隔離驗收
 
 - 基線 `170db408c3c0da8a67429bef8b72ca79c998260e`：實體九容器、Compose 與還原控制 55 項通過；另批 PostgreSQL／G5 還原與 G6 整鏈 59 項通過。兩批均無跳過，四個 GitHub Actions 工作流程成功。
